@@ -1,0 +1,15 @@
+name: Sync release history after merge
+
+on:
+  pull_request:
+    types: [closed]
+    branches: [main]
+
+permissions: {}
+
+jobs:
+  sync:
+    permissions:
+      contents: write
+      pull-requests: write
+    uses: gaia-framework/.github/.github/workflows/sync-release.yml@66e45b91257aa3bbf0b8c35f3366330efc283ef1
