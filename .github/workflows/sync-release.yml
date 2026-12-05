@@ -73,24 +73,27 @@ jobs:
           SHA: ${{ steps.revision.outputs.sha }}
         run: |
           set -euo pipefail
+          branch_path() { jq -rn --arg ref "$1" '$ref | split("/") | map(@uri) | join("/")'; }
           branch_sha() {
-            gh api "repos/$GH_REPO/git/ref/heads/$1" --jq .object.sha
+            gh api "repos/$GH_REPO/git/ref/heads/$(branch_path "$1")" --jq .object.sha
           }
           contains() {
             gh api "repos/$GH_REPO/compare/$1...$2" --jq .behind_by
           }
           source_sha=$(branch_sha "$SOURCE")
           target_sha=$(branch_sha "$TARGET")
-          if [[ $(contains "$SHA" "$source_sha") != 0 ]]; then
+          source_behind=$(contains "$SHA" "$source_sha")
+          target_behind=$(contains "$SHA" "$target_sha")
+          if [[ "$source_behind" != 0 ]]; then
             echo "::error::The release commit is outside $SOURCE."; exit 1
           fi
-          if [[ $(contains "$SHA" "$target_sha") == 0 ]]; then
+          if [[ "$target_behind" == 0 ]]; then
             echo "$TARGET already contains $SHA." >> "$GITHUB_STEP_SUMMARY"; exit 0
           fi
 
           branch="automation/sync-$SOURCE-to-$TARGET-${SHA:0:12}"
           ref="refs/heads/$branch"
-          head=$(gh api "repos/$GH_REPO/git/matching-refs/heads/$branch" |
+          head=$(gh api "repos/$GH_REPO/git/matching-refs/heads/$(branch_path "$branch")" |
             jq -r --arg ref "$ref" '.[] | select(.ref == $ref) | .object.sha')
           if [[ -z "$head" ]]; then
             gh api --method POST "repos/$GH_REPO/git/refs" -f ref="$ref" -f sha="$SHA" --silent
@@ -99,8 +102,8 @@ jobs:
             echo "::error::The existing sync branch no longer contains the release."; exit 1
           fi
 
-          pr=$(gh pr list --state all --base "$TARGET" --head "$branch" --json number,state,headRepositoryOwner |
-            jq -r --arg owner "$GITHUB_REPOSITORY_OWNER" '[.[] | select(.headRepositoryOwner.login == $owner)][0] // empty')
+          pr=$(gh pr list --state all --base "$TARGET" --head "$branch" --json number,state,isCrossRepository |
+            jq -r '[.[] | select(.isCrossRepository == false)][0] // empty')
           if [[ -z "$pr" ]]; then
             url=$(gh pr create --base "$TARGET" --head "$branch" --title "Sync $SOURCE into $TARGET" \
               --body "Bring release commit $SHA into $TARGET. Use a merge commit to preserve the release tag's ancestry.")
