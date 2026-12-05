@@ -1,0 +1,141 @@
+name: Sync release history
+
+on:
+  workflow_call:
+    inputs:
+      source-branch:
+        description: Branch containing stable releases (defaults to the caller's default branch)
+        type: string
+      target-branch:
+        description: Branch that receives the release history
+        type: string
+        default: develop
+      release-tag:
+        description: Published stable tag for callers that release by manual dispatch
+        type: string
+      auto-merge:
+        description: Request a merge commit when repository policy permits auto-merge
+        type: boolean
+        default: true
+
+permissions: {}
+
+jobs:
+  sync:
+    if: >-
+      !github.event.repository.fork &&
+      ((github.event_name == 'pull_request' && github.event.action == 'closed' &&
+        github.event.pull_request.merged &&
+        github.event.pull_request.head.repo.full_name == github.repository &&
+        github.base_ref == (inputs.source-branch || github.event.repository.default_branch) &&
+        (startsWith(github.head_ref, 'release/') || startsWith(github.head_ref, 'hotfix/'))) ||
+       (github.event_name == 'workflow_dispatch' && inputs.release-tag != '' &&
+        github.ref_type == 'branch' &&
+        github.ref_name == (inputs.source-branch || github.event.repository.default_branch)))
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+      pull-requests: write
+    concurrency:
+      group: release-sync-${{ inputs.target-branch }}-${{ github.event.pull_request.merge_commit_sha || inputs.release-tag }}
+      cancel-in-progress: false
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      SOURCE: ${{ inputs.source-branch || github.event.repository.default_branch }}
+      TARGET: ${{ inputs.target-branch }}
+
+    steps:
+      - name: Resolve the released revision
+        id: revision
+        env:
+          MERGED_SHA: ${{ github.event.pull_request.merge_commit_sha }}
+          TAG: ${{ inputs.release-tag }}
+        run: |
+          set -euo pipefail
+          git check-ref-format "refs/heads/$SOURCE"
+          git check-ref-format "refs/heads/$TARGET"
+          [[ "$SOURCE" != "$TARGET" ]] || { echo "::error::Source and target must differ"; exit 1; }
+          sha="$MERGED_SHA"
+          if [[ "$GITHUB_EVENT_NAME" == workflow_dispatch ]]; then
+            git check-ref-format "refs/tags/$TAG"
+            tag_path=$(jq -rn --arg tag "$TAG" '$tag|@uri')
+            gh api "repos/$GH_REPO/releases/tags/$tag_path" |
+              jq -e --arg tag "$TAG" '.tag_name == $tag and .published_at != null and (.draft or .prerelease | not)' >/dev/null
+            sha=$(gh api "repos/$GH_REPO/commits/refs/tags/$tag_path" --jq .sha)
+          fi
+          [[ "$sha" =~ ^[0-9a-f]{40}$ ]]
+          echo "sha=$sha" >> "$GITHUB_OUTPUT"
+
+      - name: Open or reuse the synchronization PR
+        id: pull
+        env:
+          SHA: ${{ steps.revision.outputs.sha }}
+        run: |
+          set -euo pipefail
+          branch_sha() {
+            gh api "repos/$GH_REPO/git/ref/heads/$1" --jq .object.sha
+          }
+          contains() {
+            gh api "repos/$GH_REPO/compare/$1...$2" --jq .behind_by
+          }
+          source_sha=$(branch_sha "$SOURCE")
+          target_sha=$(branch_sha "$TARGET")
+          if [[ $(contains "$SHA" "$source_sha") != 0 ]]; then
+            echo "::error::The release commit is outside $SOURCE."; exit 1
+          fi
+          if [[ $(contains "$SHA" "$target_sha") == 0 ]]; then
+            echo "$TARGET already contains $SHA." >> "$GITHUB_STEP_SUMMARY"; exit 0
+          fi
+
+          branch="automation/sync-$SOURCE-to-$TARGET-${SHA:0:12}"
+          ref="refs/heads/$branch"
+          head=$(gh api "repos/$GH_REPO/git/matching-refs/heads/$branch" |
+            jq -r --arg ref "$ref" '.[] | select(.ref == $ref) | .object.sha')
+          if [[ -z "$head" ]]; then
+            gh api --method POST "repos/$GH_REPO/git/refs" -f ref="$ref" -f sha="$SHA" --silent
+            head="$SHA"
+          elif [[ $(contains "$SHA" "$head") != 0 ]]; then
+            echo "::error::The existing sync branch no longer contains the release."; exit 1
+          fi
+
+          pr=$(gh pr list --state all --base "$TARGET" --head "$branch" --json number,state,headRepositoryOwner |
+            jq -r --arg owner "$GITHUB_REPOSITORY_OWNER" '[.[] | select(.headRepositoryOwner.login == $owner)][0] // empty')
+          if [[ -z "$pr" ]]; then
+            url=$(gh pr create --base "$TARGET" --head "$branch" --title "Sync $SOURCE into $TARGET" \
+              --body "Bring release commit $SHA into $TARGET. Use a merge commit to preserve the release tag's ancestry.")
+          else
+            number=$(jq -r .number <<< "$pr")
+            case $(jq -r .state <<< "$pr") in
+              CLOSED) gh pr reopen "$number" ;;
+              MERGED) echo "::error::A prior merge did not preserve the release ancestry."; exit 1 ;;
+            esac
+            url=$(gh pr view "$number" --json url --jq .url)
+          fi
+          echo "url=$url" >> "$GITHUB_OUTPUT"
+          echo "head=$head" >> "$GITHUB_OUTPUT"
+          echo "Sync PR: $url. Approve its workflow runs if prompted and merge with a merge commit." >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Request merge after required checks and reviews
+        if: inputs.auto-merge && steps.pull.outputs.url != ''
+        env:
+          PR: ${{ steps.pull.outputs.url }}
+          HEAD_SHA: ${{ steps.pull.outputs.head }}
+        run: |
+          set -euo pipefail
+          enabled=$(gh api "repos/$GH_REPO" --jq .allow_auto_merge)
+          if [[ "$enabled" != true ]]; then exit 0; fi
+          for delay in 1 2 4 8 16; do
+            info=$(gh pr view "$PR" --json mergeable,autoMergeRequest)
+            [[ $(jq -r .mergeable <<< "$info") == UNKNOWN ]] || break
+            sleep "$delay"
+          done
+          if [[ $(jq -r .mergeable <<< "$info") != MERGEABLE ]]; then
+            echo "Check mergeability or resolve conflicts on the sync branch before merging." >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          case $(jq -r '.autoMergeRequest.mergeMethod // "NONE"' <<< "$info") in
+            MERGE) exit 0 ;;
+            NONE) gh pr merge "$PR" --auto --merge --match-head-commit "$HEAD_SHA" ;;
+            *) echo "::error::The existing auto-merge method would discard release ancestry."; exit 1 ;;
+          esac
