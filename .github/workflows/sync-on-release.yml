@@ -1,4 +1,4 @@
-name: Sync release history after merge
+name: Publish and sync release
 
 on:
   pull_request:
@@ -8,7 +8,43 @@ on:
 permissions: {}
 
 jobs:
+  publish:
+    if: >-
+      !github.event.repository.fork && github.event.pull_request.merged &&
+      github.event.pull_request.head.repo.full_name == github.repository &&
+      (startsWith(github.head_ref, 'release/') || startsWith(github.head_ref, 'hotfix/'))
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      BRANCH: ${{ github.head_ref }}
+      REVISION: ${{ github.event.pull_request.merge_commit_sha }}
+
+    steps:
+      - name: Publish the tagged merge commit
+        shell: bash
+        run: |
+          set -euo pipefail
+          version=${BRANCH#*/}
+          [[ "$version" =~ ^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]
+          tag="v$version"
+          tagged=$(gh api "repos/$GH_REPO/git/matching-refs/tags/$tag" |
+            jq -r --arg ref "refs/tags/$tag" '.[] | select(.ref == $ref) | .object.sha')
+          if [[ -z "$tagged" ]]; then
+            gh api --method POST "repos/$GH_REPO/git/refs" -f ref="refs/tags/$tag" -f sha="$REVISION" --silent
+          elif [[ "$tagged" != "$REVISION" ]]; then
+            echo "::error::The existing tag points to a different commit."; exit 1
+          fi
+          if gh release view "$tag" --json isDraft,isPrerelease > "$RUNNER_TEMP/release.json"; then
+            jq -e '(.isDraft or .isPrerelease) | not' "$RUNNER_TEMP/release.json" >/dev/null
+          else
+            gh release create "$tag" --verify-tag --generate-notes --title "GAIA organization workflows $tag"
+          fi
+
   sync:
+    needs: publish
     permissions:
       contents: write
       pull-requests: write
