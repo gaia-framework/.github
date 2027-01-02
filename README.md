@@ -23,3 +23,5 @@ On a closed pull request, the workflow accepts a merged `release/*` or `hotfix/*
 | `auto-merge` | `true` | Request merge-commit auto-merge when the repository enables it. Set to `false` for a maintainer to merge. |
 
 Enable **Allow GitHub Actions to create and approve pull requests** and allow merge commits in adopting repos. The workflow uses the caller's built-in token and never approves its own PR. Approve the PR's workflow runs if GitHub prompts, then follow the target branch's check and review requirements. For conflicts, merge the target into the sync branch, resolve the conflicts there, and merge the PR with a merge commit. Reruns reuse the PR and skip a revision already present on the target.
+
+Copyright (c) 2026-2027 GAIA Framework contributors
